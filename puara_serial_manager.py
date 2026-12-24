@@ -1,196 +1,251 @@
 """Puara Serial Manager.
 
+Controls the Puara devices connected to this computer, with OSC messages over USB.
+
 Usage:
-  puara_serial_manager.py <wifiSSID> <wifiPSK> <ipAddress> <port>
+  puara_serial_manager.py list [--wait=<seconds>]
+  puara_serial_manager.py send <message> [--wait=<seconds>]
+  puara_serial_manager.py configure <wifiSSID> <wifiPSK> [<ipAddress> [<port>]]
   puara_serial_manager.py -h | --help
   puara_serial_manager.py -v | --version
 
+Commands:
+  list       Show the name of each device.
+  send       Send a message such as '/Puara_001/info' or '/*/ping', and show the replies.
+  configure  Give a network, and optionally an OSC destination, to each device. The command
+             keeps running, and also configures the devices connected later.
+
 Options:
-  -h --help     Show this screen.
-  -v --version  Show version.
+  --wait=<seconds>  How long to look for the devices [default: 6].
+  -h --help         Show this screen.
+  -v --version      Show version.
 """
 
 # Standard libraries
-from collections import namedtuple
-from string import Template
-from typing import NamedTuple, Optional
-import json
-import logging
+from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
+import re
+import sys
 import threading
-from time import sleep
+import time
 
 # Third-party libraries
 from docopt import docopt
+from pythonosc.osc_message import OscMessage, ParseError
+from pythonosc.osc_message_builder import OscMessageBuilder
 import serial
-import serial.tools.list_ports
-
-# Local libraries
-from .wired import tstick, tstick_serial, tstick_osc
+from serial.tools import list_ports
 
 BAUDRATE = 115200
-READ_TIMEOUT_SECS = 5.0
+PING_TIMEOUT_SECS = 2.0
+# time for a device to connect to its network and start to answer
+BOOT_TIMEOUT_SECS = 60.0
+# a WiFi scan takes a few seconds
+REPLY_TIMEOUT_SECS = 15.0
 
-CONFIG_TEMPLATE = '''
-{
-    "wifiSSID": "$ssid",
-    "wifiPSK": "$psk",
-    "oscPORT1": $osc_port,
-    "oscIP1": "$ip_addr"
-}
-'''
-
-DATA_START = b'<<<'
-DATA_END = b'>>>'
-
-WifiNetwork = namedtuple("WifiNetwork", ['ssid', 'psk'])
-
-
-class Config(NamedTuple):
-    ip_addr: str
-    port: int
-
-class Device(NamedTuple):
-    device_id: str
-    ser: serial.Serial
-    name: Optional[str]=None
-
-    def __str__(self):
-        if self.name is None:
-            return self.device_id
-        else:
-            return self.name
-
-    def named_device(self, name):
-        return Device(self.device_id, self.ser, name)
+# SLIP framing (OSC 1.1), see https://puara.github.io/puara-module/usb_control.html
+END, ESC = b"\xc0", b"\xdb"
 
 
 class PuaraSerialException(Exception):
     pass
 
 
-class SerialManager:
-    def __init__(self, wifi: WifiNetwork, ip_address: Optional[str]=None, port: Optional[str]=None, config_delegate=None):
-        self.wifi = wifi
-        self.devices = {}
-        self.scanner = threading.Thread(target=self.scan_thread, daemon=True)
-        self.scanner.start()
-        self.config = Config(ip_address, port)
-        self.config_delegate = config_delegate
-        self.config_template = Template(CONFIG_TEMPLATE)
-        self.wired_tsticks = tstick.all_tsticks()
+class Device:
+    """A Puara device on an open serial port."""
 
-    def scan_thread(self):
+    def __init__(self, port_name):
+        self.name = None
+        self.port = serial.Serial(port_name, BAUDRATE, timeout=PING_TIMEOUT_SECS, exclusive=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.port.port})"
+
+    def close(self):
+        self.port.close()
+
+    def send(self, address, *arguments):
+        builder = OscMessageBuilder(address)
+        for argument in arguments:
+            builder.add_arg(argument)
+        packet = builder.build().dgram
+        packet = packet.replace(ESC, ESC + b"\xdd").replace(END, ESC + b"\xdc")
+        self.port.write(END + packet + END)
+
+    def receive(self, timeout):
+        """Return the next message, or None when nothing arrives before the timeout."""
+        self.port.timeout = timeout
+        self.port.read_until(END)  # skips the debug output
         while True:
-            for port in serial.tools.list_ports.comports():
-                device_id = port.serial_number
-                if not device_id:
-                    device_id = port.hwid
-                if device_id in self.devices:
-                    pass
-                    # TODO(p42ul): do something with these?
-                # Wired T-Stick
-                elif device_id in [ts.ser() for ts in self.wired_tsticks]:
-                    tstick = [ts for ts in self.wired_tsticks if device_id == ts.ser()][0]
-                    config_data = self.config_delegate(tstick.name())
-                    lexer = tstick.lexer()
-                    parser = tstick.parser()
-                    baudrate = tstick.baudrate()
-                    sender = tstick_osc.OSCSender(tstick.name(), '127.0.0.1', config_data.port)
-                    lexer.subscribe(parser.parse)
-                    parser.subscribe(sender.send)
-                    self.devices[device_id] = tstick_serial.TStickSerial(port.device, baudrate, tstick_serial.READ_SIZE, lexer.enqueue, b's')
-                else:
-                    ser = serial.Serial()
-                    ser.port, ser.baudrate, ser.timeout = port.device, BAUDRATE, READ_TIMEOUT_SECS
-                    device = Device(device_id, ser)
-                    self.devices[device_id] = device
-                    print(f'found new serial device {device}')
-                    try:
-                        ser.open()
-                    except serial.SerialException as e:
-                        print(f"Couldn't open serial device {device}, got error {e}")
-                    threading.Thread(target=self.configure_device, args=[device]).start()
-            sleep(1)
+            packet = self.port.read_until(END)
+            if not packet.endswith(END):
+                return None
+            packet = packet[:-1].replace(ESC + b"\xdc", END).replace(ESC + b"\xdd", ESC)
+            try:
+                return OscMessage(packet)
+            except ParseError:
+                pass  # noise, and its last byte starts the next frame
 
-    def create_config(self, config):
-        return self.config_template.substitute(ip_addr=config.ip_addr, osc_port=config.port,
-                    ssid=self.wifi.ssid, psk=self.wifi.psk)
+    def ping(self):
+        """Ask for the name of the device. Return False when nothing answers."""
+        self.send("/*/ping")
+        reply = self.receive(PING_TIMEOUT_SECS)
+        if reply is None or not reply.address.endswith("/ping"):
+            return False
+        self.name = reply.params[0]
+        return True
 
-    def configure_device(self, device: Device):
-        print(f'waiting for {device} to become ready...')
-        self.wait_for_device_ready(device)
-        print(f'{device} ready.')
-        if device.name is None:
-            name = self.get_device_name(device)
-            device = device.named_device(name)
-            print(f'{device.device_id} is {device.name}')
-        print(f'getting config data from {device}')
-        config_data = self.get_config_data(device)
-        config_json = json.loads(config_data)
-        if self.config_delegate:
-            desired_data = self.create_config(self.config_delegate(device.name))
-        else:
-            desired_data = self.create_config(self.config)
-        desired_json = json.loads(desired_data)
-        needs_config = False
-        for k, desired_v in desired_json.items():
-            if not config_json[k] == desired_v:
-                needs_config = True
-                print(f'value of {k} does not match | desired: "{desired_v}" device: "{config_json[k]}"')
-        if needs_config:
-            print(f'configuring {device}')
-            device.ser.write(f'sendconfig {json.dumps(desired_json)}'.encode('utf-8'))
-            # TODO(p42ul): Replace this with an ACK from the device side.
-            sleep(3)
-            device.ser.write(b'writeconfig')
-            sleep(3)
-            print(f'{device} has been successfully configured. rebooting to initialize config')
-            device.ser.write(b'reboot')
-            device.ser.close()
-
-    def wait_for_device_ready(self, device: Device):
-        ser = device.ser
-        expected = b'pong'
+    def request(self, command, *arguments):
+        """Send a command and return its replies as {address after the name: value}."""
+        prefix = f"/{self.name}/"
+        self.send(prefix + command, *arguments)
+        replies = {}
         while True:
-            ser.write(b'ping')
-            data = ser.read_until(expected=expected)
-            if expected in data:
-                break
-            sleep(READ_TIMEOUT_SECS)
-        ser.reset_output_buffer()
-        sleep(READ_TIMEOUT_SECS)
+            reply = self.receive(REPLY_TIMEOUT_SECS)
+            if reply is None:
+                raise PuaraSerialException(f"{self} does not answer to {command}")
+            if reply.address == prefix + "error":
+                raise PuaraSerialException(f"{self}: {reply.params[0]}: {reply.params[1]}")
+            replies[reply.address[len(prefix):]] = reply.params[0] if reply.params else None
+            if reply.address == prefix + command:
+                return replies
 
-    def get_response(self, device: Device, request: str) -> str:
-        ser = device.ser
-        ser.write(request.encode('utf-8'))
-        start_data = ser.read_until(expected=DATA_START)
-        if DATA_START not in start_data:
-            raise PuaraSerialException(f'received {start_data} in response to "{request}" from {device} on {ser.port}')
-        response_data = ser.read_until(expected=DATA_END)
-        if DATA_END not in response_data:
-            raise PuaraSerialException(f'"{DATA_END}" not received in time from {device} on {ser.port}')
-        response_data = response_data.decode('utf-8', 'backslashreplace')
-        response_data = response_data.strip(str(DATA_END, 'utf-8'))
-        return response_data
-
-    def get_config_data(self, device) -> str:
-        return self.get_response(device, 'readconfig')
-
-    def get_device_name(self, device) -> str:
-        return self.get_response(device, 'whatareyou')
-
-    def print_available_ports(self):
-        for port in serial.tools.list_ports.comports():
-            print(f'{port}: hwid {port.hwid} vid {port.vid} pid {port.pid}')
+    def send_text(self, message):
+        """Send a message in text form, and yield the replies in the same form."""
+        command = message_parts(message)[1]
+        self.port.reset_input_buffer()
+        self.port.write(message.encode("utf-8") + b"\n")
+        self.port.timeout = REPLY_TIMEOUT_SECS
+        while True:
+            text = self.port.read_until(b">>>").decode("utf-8", "replace")
+            if not text.endswith(">>>"):
+                raise PuaraSerialException(f"{self} does not answer to {message}")
+            reply = text[:-3].rpartition("<<<")[2]
+            yield reply
+            if message_parts(reply)[1] in (command, "error"):
+                return
 
 
-def main(args):
-    wifi = WifiNetwork(ssid=args['<wifiSSID>'], psk=args['<wifiPSK>'])
-    _ = SerialManager(wifi, args['<ipAddress>'], args['<port>'])
+def message_parts(message):
+    """Return the device name and the command of a message in text form."""
+    match = re.match(r'\s*(?:"/([^"/]*)/([^"]*)"|/([^\s/]*)/(\S*))', message)
+    if match is None:
+        raise PuaraSerialException(f"expected a message such as '/*/ping', got '{message}'")
+    return (match[1], match[2]) if match[1] is not None else (match[3], match[4])
+
+
+def usb_ports():
+    return [port for port in list_ports.comports() if port.vid is not None]
+
+
+def find_devices(wait):
+    """Open the USB serial ports, and return the devices that answer."""
+    def find(port):
+        try:
+            device = Device(port.device)
+        except serial.SerialException as e:
+            print(f"Could not open {port.device}: {e}", file=sys.stderr)
+            return None
+        # a board that restarts when the port opens needs more than one attempt
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            if device.ping():
+                return device
+        device.close()
+        return None
+
+    ports = usb_ports()
+    if not ports:
+        return []
+    with ThreadPoolExecutor(len(ports)) as pool:
+        return [device for device in pool.map(find, ports) if device]
+
+
+def configure(device, ssid, psk, ip_address=None, osc_port=None):
+    """Send the values that differ, save them, and restart the device."""
+    changes = {"config": {"wifiSSID": ssid, "wifiPSK": psk}, "settings": {}}
+    if ip_address is not None:
+        changes["settings"]["oscIP"] = ip_address
+    if osc_port is not None:
+        changes["settings"]["oscPORT"] = int(osc_port)
+
+    changed = False
+    for group, values in changes.items():
+        current = device.request(group)
+        different = []
+        for key, value in values.items():
+            if f"{group}/{key}" not in current:
+                print(f"{device} has no setting {key}")
+            elif current[f"{group}/{key}"] != value:
+                device.request(f"{group}/{key}", value)
+                different.append(key)
+        if different:
+            device.request(f"write{group}")
+            print(f"{device}: saved {', '.join(different)}")
+            changed = True
+    if changed:
+        device.request("reboot")
+        print(f"{device} restarts with its new configuration")
+    else:
+        print(f"{device} is already configured")
+
+
+def configure_all(*values):
+    """Configure each device that is or gets connected, until the user stops the program."""
+    def run(port):
+        device = None
+        try:
+            device = Device(port.device)
+            deadline = time.monotonic() + BOOT_TIMEOUT_SECS
+            while not device.ping():
+                if time.monotonic() > deadline:
+                    raise PuaraSerialException("no answer from a device with puara-module 2.0.0 or later")
+            configure(device, *values)
+        except (serial.SerialException, PuaraSerialException) as e:
+            print(f"Could not configure {port.device}: {e}", file=sys.stderr)
+        finally:
+            if device:
+                device.close()
+
+    print("Waiting for devices")
+    known = set()
     while True:
-        sleep(1)
+        ports = {port.device: port for port in usb_ports()}
+        for name in ports.keys() - known:
+            threading.Thread(target=run, args=[ports[name]], daemon=True).start()
+        # a disconnected port is forgotten, so the next device on it is configured too
+        known = set(ports)
+        time.sleep(1)
 
 
-if __name__ == '__main__':
-    args = docopt(__doc__, version="Puara Serial Manager 0.1")
-    main(args)
+def main():
+    args = docopt(__doc__, version="Puara Serial Manager 2.0")
+    if args["configure"]:
+        configure_all(args["<wifiSSID>"], args["<wifiPSK>"], args["<ipAddress>"], args["<port>"])
+        return
+
+    if args["send"]:
+        name = message_parts(args["<message>"])[0]
+    devices = find_devices(float(args["--wait"]))
+    if not devices:
+        raise PuaraSerialException("no device found")
+    if args["list"]:
+        for device in devices:
+            print(f"{device.port.port}: {device.name}")
+        return
+    matches = [device for device in devices if fnmatchcase(device.name, name)]
+    if not matches:
+        found = ", ".join(device.name for device in devices)
+        raise PuaraSerialException(f"no device named {name} (found {found})")
+    for device in matches:
+        for reply in device.send_text(args["<message>"]):
+            print(reply)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except PuaraSerialException as e:
+        sys.exit(str(e))
+    except KeyboardInterrupt:
+        pass
